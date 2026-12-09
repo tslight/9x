@@ -11,7 +11,7 @@
 #define COL_BAR_EXIT   0xEE9999    /* exit button - red */
 #define COL_BAR_LOCK   0xEEEE99    /* lock button - yellow */
 #define COL_BAR_BATT   0xCCCC88    /* battery - olive */
-#define COL_BAR_BATT1  0xCC8888    /* battery at BATT_MID% or less - dusty red */
+#define COL_BAR_BATT1  0xCC8888    /* battery under BATT_MID% - dusty red */
 #define COL_BAR_BATT2  0xAA0000    /* battery under BATT_LOW% - red */
 #define COL_BAR_BATT2F 0xFFFFFF    /* battery under BATT_LOW% text - white */
 #define COL_BAR_CLOCK  0xFFEAFF    /* clock - pink */
