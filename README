@@ -25,8 +25,8 @@ OPTIONS
      -v  Erase computer. Weep.
 
 MOUSE
-   Run Button
-     Hover        Launch.
+   Root Window
+     Button 1     Sweep.
    Launcher
      Button 1     Launch.
      Button 3     Sweep.
@@ -44,12 +44,10 @@ MOUSE
      Button 2     Delete.
      Button 3     Move.
      Doubleclick  Tile.
-   Root Window/Battery/Clock
-     B1           Sweep.
-   Anywhere
-     Ctrl-B1      B3.
-     Alt-B1       B2.
 
+EASTER EGGS
+     Creamy! Gotta catch 'em all!
+     
 CUSTOMIZATION
      Read the goddamn src(1) you filthy heathen.
 
