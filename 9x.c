@@ -128,11 +128,13 @@ static Pixmap        barpix;
 static GC            bargc;
 static XftDraw      *bardraw;
 static XftColor      bar_fg, bar_bg, bar_sel, bar_self, bar_tab;
-static XftColor      bar_run, bar_exit, bar_desk[DESK_COLORS];
+static XftColor      bar_run, bar_exit, bar_lock, bar_battery[3], bar_battfg, bar_clock;
+static XftColor      bar_desk[DESK_COLORS];
 
 static Client       *bar_tabs[MAXCLIENTS];
 static int           bar_tab_x[MAXCLIENTS], bar_tab_w[MAXCLIENTS], bar_ntabs;
 static int           bar_run_x, bar_run_w, bar_desk_w, bar_status_x, bar_exit_x, bar_exit_w;
+static int           bar_lock_x, bar_lock_w;
 static int           bar_desk_x[NDESKS];
 static int           launch_visible, launch_ncmds, launch_sel = -1, launch_scroll;
 static int           launch_filterlen, launch_nfiltered, launch_nitems;
@@ -261,28 +263,42 @@ readbattery(void)
 }
 #elif defined(__linux__)
 static void initbattery(void) {}
-static int
-readsysfs(const char *path)
+static char *
+readsysfs(const char *dev, const char *file, char *buf, int len)
 {
+	char path[PATH_MAX];
 	FILE *f;
-	int n = -1;
+
+	buf[0] = '\0';
+	snprintf(path, sizeof path, "/sys/class/power_supply/%s/%s", dev, file);
 	if((f = fopen(path, "r")) != NULL){
-		if(fscanf(f, "%d", &n) != 1)
-			n = -1;
+		if(!fgets(buf, len, f))
+			buf[0] = '\0';
 		fclose(f);
 	}
-	return n;
+	return buf;
 }
 static void
 readbattery(void)
 {
-	int n;
-	n = readsysfs("/sys/class/power_supply/BAT0/capacity");
-	bar_batt = (n >= 0 && n <= 100) ? n : -1;
-	n = readsysfs("/sys/class/power_supply/AC/online");
-	if(n < 0)
-		n = readsysfs("/sys/class/power_supply/ACAD/online");
-	bar_onac = n > 0;
+	DIR *d;
+	struct dirent *e;
+	char buf[16];
+
+	bar_batt = -1;
+	bar_onac = 0;
+	if(!(d = opendir("/sys/class/power_supply")))
+		return;
+	while((e = readdir(d)) != NULL){
+		readsysfs(e->d_name, "type", buf, sizeof buf);
+		if(strncmp(buf, "Mains", 5) == 0)
+			bar_onac |= atoi(readsysfs(e->d_name, "online", buf, sizeof buf)) > 0;
+		else if(strncmp(buf, "Battery", 7) == 0 && bar_batt < 0
+		&& strncmp(readsysfs(e->d_name, "scope", buf, sizeof buf), "Device", 6) != 0
+		&& *readsysfs(e->d_name, "capacity", buf, sizeof buf))
+			bar_batt = MIN(atoi(buf), 100);	/* worn batteries can claim 105% */
+	}
+	closedir(d);
 }
 #else
 static void initbattery(void) {}
@@ -601,8 +617,8 @@ bar_redraw(void)
 	Client *dc;
 	time_t now;
 	struct tm *t;
-	char status[96], dbuf[2];
-	int x, slen, rightw, tabarea, statusw, i;
+	char batt[16], clock[64], dbuf[2];
+	int x, blen = 0, clen, battw = 0, clockw, rightw, tabarea, i, lvl;
 	int wincnt[NDESKS] = {0};
 
 	if(launch_visible){
@@ -610,12 +626,11 @@ bar_redraw(void)
 		return;
 	}
 	now = time(NULL);
-	slen = bar_batt < 0 ? 0 : snprintf(status, sizeof status,
-		bar_onac ? "%d%% " : "!%d%% ", bar_batt);
-	if(!(t = localtime(&now))
-	|| !strftime(status + slen, sizeof status - (size_t)slen, TIMEFMT, t))
-		strcpy(status + slen, "??:??");
-	slen = (int)strlen(status);
+	if(bar_batt >= 0 && !(bar_onac && bar_batt > BATT_HIDE))
+		blen = snprintf(batt, sizeof batt, bar_onac ? "%d%%" : "!%d%%", bar_batt);
+	if(!(t = localtime(&now)) || !strftime(clock, sizeof clock, TIMEFMT, t))
+		strcpy(clock, "??:??");
+	clen = (int)strlen(clock);
 
 	XSetForeground(dpy, bargc, bar_bg.pixel);
 	XFillRectangle(dpy, barpix, bargc, 0, 0, barw, barh);
@@ -627,9 +642,13 @@ bar_redraw(void)
 	x += bar_run_w + 2*BAR_GAP;
 
 	bar_desk_w = xft_textwidth("0", 1) + 2*BAR_BTN_PAD;
+	bar_lock_w = xft_textwidth("Lock", 4) + 2*BAR_BTN_PAD;
 	bar_exit_w = xft_textwidth("Exit", 4) + 2*BAR_BTN_PAD;
-	statusw = xft_textwidth(status, slen) + 2*BAR_GAP;
-	rightw = (bar_desk_w + BAR_GAP) * NDESKS + statusw + bar_exit_w + BAR_PAD;
+	if(blen)
+		battw = xft_textwidth(batt, blen) + 2*BAR_BTN_PAD + BAR_GAP;
+	clockw = xft_textwidth(clock, clen) + 2*BAR_BTN_PAD;
+	rightw = (bar_desk_w + BAR_GAP) * NDESKS + battw + clockw + 2*BAR_GAP
+		+ bar_lock_w + BAR_GAP + bar_exit_w + BAR_PAD;
 	tabarea = (int)barw - x - rightw;
 
 	bar_drawtabs(x, tabarea, rightw);
@@ -648,9 +667,19 @@ bar_redraw(void)
 	}
 
 	bar_status_x = x;
-	XftDrawStringUtf8(bardraw, &bar_fg, xftfont, x, BAR_PAD + xftfont->ascent,
-		(const FcChar8 *)status, slen);
-	x += statusw;
+	if(blen){
+		lvl = bar_batt < BATT_LOW ? 2 : bar_batt <= BATT_MID ? 1 : 0;
+		XftDrawRect(bardraw, &bar_battery[lvl], x, 0, (unsigned int)(battw - BAR_GAP), barh);
+		XftDrawStringUtf8(bardraw, lvl == 2 ? &bar_battfg : &bar_fg, xftfont,
+			x + BAR_BTN_PAD, BAR_PAD + xftfont->ascent, (const FcChar8 *)batt, blen);
+	}
+	x += battw;
+	bar_drawbtn(x, clockw, clock, clen, 0, &bar_clock);
+	x += clockw + 2*BAR_GAP;
+
+	bar_lock_x = x;
+	bar_drawbtn(x, bar_lock_w, "Lock", 4, 0, &bar_lock);
+	x += bar_lock_w + BAR_GAP;
 
 	bar_exit_x = x;
 	bar_drawbtn(x, bar_exit_w, "Exit", 4, 0, &bar_exit);
@@ -1506,6 +1535,11 @@ buttonpress(XButtonEvent *e)
 				return;
 			}
 		}
+		if(e->x >= bar_lock_x && e->x < bar_lock_x + bar_lock_w){
+			if(btn == Button1)
+				spawn((char *[]){"/bin/sh", "-c", LOCK, NULL});
+			return;
+		}
 		if(e->x >= bar_exit_x && e->x < bar_exit_x + bar_exit_w){
 			if(btn == Button1)
 				running = 0;
@@ -1719,6 +1753,12 @@ setup_bar(void)
 	bar_tab = getxftcolor(COL_BAR_TAB);
 	bar_run = getxftcolor(COL_BAR_RUN);
 	bar_exit = getxftcolor(COL_BAR_EXIT);
+	bar_lock = getxftcolor(COL_BAR_LOCK);
+	bar_battery[0] = getxftcolor(COL_BAR_BATT);
+	bar_battery[1] = getxftcolor(COL_BAR_BATT1);
+	bar_battery[2] = getxftcolor(COL_BAR_BATT2);
+	bar_battfg = getxftcolor(COL_BAR_BATT2F);
+	bar_clock = getxftcolor(COL_BAR_CLOCK);
 	bar_desk[0] = getxftcolor(COL_BAR_DESK0);
 	bar_desk[1] = getxftcolor(COL_BAR_DESK1);
 	bar_desk[2] = getxftcolor(COL_BAR_DESK2);
