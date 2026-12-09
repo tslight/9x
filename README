@@ -44,14 +44,11 @@ MOUSE
      Button 2     Delete.
      Button 3     Move.
      Doubleclick  Tile.
-   Battery/Clock
-     B1/2/3       Sweep.
-     B4/5         Scroll Desktops.
-   Root Window
-     B1/2/3       Sweep.
-     B4/5         Scroll Desktops.
-   Root Edges & Corners
-     Edgesnapping
+   Root Window/Battery/Clock
+     B1           Sweep.
+   Anywhere
+     Ctrl-B1      B3.
+     Alt-B1       B2.
 
 CUSTOMIZATION
      Read the goddamn src(1) you filthy heathen.

@@ -7,7 +7,7 @@ CFLAGS	+= -Wall -Wconversion -Wextra -Wshadow -Wunused
 CFLAGS	+= -Wmissing-prototypes -Wstrict-prototypes
 CFLAGS	+= -Wuninitialized -Wimplicit-fallthrough
 CFLAGS	+= `pkg-config --cflags x11 xft`
-CFLAGS	+= -DVERSION=\"${VERSION}\"
+CFLAGS	+= -D_DEFAULT_SOURCE -DVERSION=\"${VERSION}\"
 LDFLAGS	= `pkg-config --libs x11 xft`
 
 SRC = ${PROG}.c
@@ -18,6 +18,8 @@ all: ${PROG}
 .c.o:
 	${CC} ${CFLAGS} -c $<
 
+${OBJ}: config.h
+
 ${PROG}: ${OBJ}
 	${CC} -o $@ ${OBJ} ${LDFLAGS} ${LIBS}
 
@@ -25,6 +27,7 @@ clean:
 	rm -f ${PROG} ${OBJ}
 
 install: ${PROG}
+	install -d ${PREFIX}/bin ${MANDIR}
 	install -s ${PROG} ${PREFIX}/bin
 	install -m 644 ${PROG}.1 ${MANDIR}/${PROG}.1
 

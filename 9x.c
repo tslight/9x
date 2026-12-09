@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <err.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
@@ -38,18 +39,18 @@
 #define LENGTH(x)   (sizeof(x) / sizeof((x)[0]))
 #define MAX(a, b)   ((a) > (b) ? (a) : (b))
 #define MIN(a, b)   ((a) < (b) ? (a) : (b))
-#define CLAMP(x,lo,hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+#define CLAMP(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
 #define USED(x)     ((void)(x))
 #define RGB16(v)    ((unsigned short)(((v) & 0xFF) * 0x101))
+#define MOUSEMASK   (ButtonPressMask|ButtonReleaseMask|PointerMotionMask)
 
 typedef struct {
-	unsigned int  width;
 	unsigned int  hot[2];
-	unsigned char mask[64];
-	unsigned char fore[64];
+	unsigned char mask[32];
+	unsigned char fore[32];
 } Cursordata;
 static Cursordata bigarrow = {
-	16, {0, 0},
+	{0, 0},
 	{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x3F,
 	  0xFF, 0x0F, 0xFF, 0x0F, 0xFF, 0x1F, 0xFF, 0x3F,
 	  0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0x3F,
@@ -60,7 +61,7 @@ static Cursordata bigarrow = {
 	  0x86, 0x0F, 0x06, 0x07, 0x02, 0x02, 0x00, 0x00 }
 };
 static Cursordata sweepdata = {
-	16, {7, 7},
+	{7, 7},
 	{0xC0, 0x03, 0xC0, 0x03, 0xC0, 0x03, 0xC0, 0x03,
 	 0xC0, 0x03, 0xC0, 0x03, 0xFF, 0xFF, 0xFF, 0xFF,
 	 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x03, 0xC0, 0x03,
@@ -71,7 +72,7 @@ static Cursordata sweepdata = {
 	 0x80, 0x01, 0x80, 0x01, 0x80, 0x01, 0x00, 0x00}
 };
 static Cursordata boxdata = {
-	16, {7, 7},
+	{7, 7},
 	{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
 	 0xFF, 0xFF, 0x1F, 0xF8, 0x1F, 0xF8, 0x1F, 0xF8,
 	 0x1F, 0xF8, 0x1F, 0xF8, 0x1F, 0xF8, 0xFF, 0xFF,
@@ -81,21 +82,8 @@ static Cursordata boxdata = {
 	 0x0E, 0x70, 0x0E, 0x70, 0x0E, 0x70, 0x0E, 0x70,
 	 0xFE, 0x7F, 0xFE, 0x7F, 0xFE, 0x7F, 0x00, 0x00}
 };
-enum {
-	BorderUnknown = 0,
-	BorderN, BorderNNE, BorderENE, BorderE,
-	BorderESE, BorderSSE, BorderS, BorderSSW,
-	BorderWSW, BorderW, BorderWNW, BorderNNW,
-	NBorder
-};
-enum { TileNone = 0, TileN, TileS, TileE, TileW, TileNW, TileNE, TileSW, TileSE, TileMax };
-static const int border2tile[NBorder] = {
-	[BorderN] = TileN, [BorderS] = TileS, [BorderE] = TileE, [BorderW] = TileW,
-	[BorderNNW] = TileNW, [BorderWNW] = TileNW,
-	[BorderNNE] = TileNE, [BorderENE] = TileNE,
-	[BorderSSW] = TileSW, [BorderWSW] = TileSW,
-	[BorderSSE] = TileSE, [BorderESE] = TileSE,
-};
+/* edges, so a corner is two of them: borders, cursors and tiles */
+enum { TileNone = 0, TileN = 1, TileS = 2, TileE = 4, TileW = 8, TileMax = 15 };
 typedef struct Client Client;
 struct Client {
 	Window  win;
@@ -104,7 +92,8 @@ struct Client {
 	unsigned int dx, dy;
 	unsigned int odx, ody;
 	int     ox, oy;
-	int     tiled;
+	int     tiled, otiled;
+	int     cursor;
 	int     fullscreen;
 	int     proto;
 	int     reparenting;
@@ -120,7 +109,7 @@ static int           screen;
 static Window        root;
 static unsigned int  sw, sh, barw, barh;
 static XftFont      *xftfont;
-static Cursor        c_arrow, c_sweep, c_box, c_border[NBorder];
+static Cursor        c_arrow, c_sweep, c_box, c_border[TileMax + 1];
 static Atom          wm_protocols, wm_delete, wm_take_focus, wm_state;
 static Atom          net_supported, net_supporting, net_client_list, net_active;
 static Atom          net_num_desks, net_cur_desk, net_wm_desk, net_workarea;
@@ -159,13 +148,6 @@ raisebar(void)
 		XRaiseWindow(dpy, barwin);
 }
 
-static unsigned long
-getcolor(unsigned long rgb)
-{
-	XColor c = {0, RGB16(rgb >> 16), RGB16(rgb >> 8), RGB16(rgb), DoRed | DoGreen | DoBlue, 0};
-	return XAllocColor(dpy, DefaultColormap(dpy, screen), &c) ? c.pixel : WhitePixel(dpy, screen);
-}
-
 static XftColor
 getxftcolor(unsigned long rgb)
 {
@@ -179,14 +161,9 @@ getxftcolor(unsigned long rgb)
 static Cursor
 makecursor(Cursordata *d)
 {
-	XColor bl = {0}, wh = {0}, dummy;
-	Colormap cmap = DefaultColormap(dpy, screen);
-	if(!XAllocNamedColor(dpy, cmap, "black", &bl, &dummy))
-		bl.pixel = BlackPixel(dpy, screen);
-	if(!XAllocNamedColor(dpy, cmap, "white", &wh, &dummy))
-		wh.pixel = WhitePixel(dpy, screen);
-	Pixmap f = XCreatePixmapFromBitmapData(dpy, root, (char *)d->fore, d->width, d->width, 1, 0, 1);
-	Pixmap m = XCreatePixmapFromBitmapData(dpy, root, (char *)d->mask, d->width, d->width, 1, 0, 1);
+	XColor bl = {0}, wh = {.red = 0xFFFF, .green = 0xFFFF, .blue = 0xFFFF};
+	Pixmap f = XCreatePixmapFromBitmapData(dpy, root, (char *)d->fore, 16, 16, 1, 0, 1);
+	Pixmap m = XCreatePixmapFromBitmapData(dpy, root, (char *)d->mask, 16, 16, 1, 0, 1);
 	Cursor cur = XCreatePixmapCursor(dpy, f, m, &bl, &wh, d->hot[0], d->hot[1]);
 	XFreePixmap(dpy, f);
 	XFreePixmap(dpy, m);
@@ -209,12 +186,23 @@ handler(Display *d, XErrorEvent *e)
 	return 0;
 }
 
+static int
+otherwm(Display *d, XErrorEvent *e)
+{
+	USED(d);
+	USED(e);
+	errx(1, "another window manager is running");
+}
+
 static void
 sigchld(int sig)
 {
+	int saved = errno;
+
 	USED(sig);
 	while(waitpid(-1, NULL, WNOHANG) > 0)
 		;
+	errno = saved;
 }
 
 static void
@@ -225,21 +213,14 @@ sigterm(int sig)
 }
 
 static void
-spawn(const char *cmd)
+spawn(char *argv[])
 {
-	pid_t p = fork();
-	if(p < 0)
-		return;
-	if(p == 0){
-		if(fork() == 0){
-			setsid();
-			close(ConnectionNumber(dpy));
-			execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
-			_exit(1);
-		}
-		_exit(0);
+	if(fork() == 0){
+		setsid();
+		close(ConnectionNumber(dpy));
+		execvp(argv[0], argv);
+		_exit(1);
 	}
-	wait(NULL);
 }
 
 #if defined(__OpenBSD__) || defined(__NetBSD__)
@@ -247,7 +228,7 @@ static int apmfd = -1;
 static void
 initbattery(void)
 {
-	apmfd = open("/dev/apm", O_RDONLY);
+	apmfd = open("/dev/apm", O_RDONLY | O_CLOEXEC);
 }
 static void
 readbattery(void)
@@ -259,14 +240,6 @@ readbattery(void)
 	}
 	bar_batt = ai.battery_life <= 100 ? (int)ai.battery_life : -1;
 	bar_onac = ai.ac_state == APM_AC_ON;
-}
-static void
-closebattery(void)
-{
-	if(apmfd >= 0){
-		close(apmfd);
-		apmfd = -1;
-	}
 }
 #elif defined(__FreeBSD__)
 static void initbattery(void) {}
@@ -286,7 +259,6 @@ readbattery(void)
 		ac = 0;
 	bar_onac = ac;
 }
-static void closebattery(void) {}
 #elif defined(__linux__)
 static void initbattery(void) {}
 static int
@@ -312,11 +284,9 @@ readbattery(void)
 		n = readsysfs("/sys/class/power_supply/ACAD/online");
 	bar_onac = n > 0;
 }
-static void closebattery(void) {}
 #else
 static void initbattery(void) {}
 static void readbattery(void) { bar_batt = -1; }
-static void closebattery(void) {}
 #endif
 
 static int
@@ -401,19 +371,15 @@ bar_drawbtn(int x, int w, const char *s, int len, int sel, XftColor *bg)
 static void
 launcher_draw(void)
 {
-	int i, x, ty, tw, maxw, idx, nlen, sel;
+	int i, x, tw, maxw, idx, nlen;
 	const char *name;
 	XGlyphInfo ext;
 
 	XSetForeground(dpy, bargc, bar_bg.pixel);
 	XFillRectangle(dpy, barpix, bargc, 0, 0, sw, barh);
 
-	ty = BAR_PAD + xftfont->ascent;
 	x = BAR_GAP;
-
-	XftDrawRect(bardraw, &bar_tab, x, 0, LAUNCH_FILTER_W, barh);
-	XftDrawStringUtf8(bardraw, &bar_fg, xftfont,
-		x + BAR_BTN_PAD, ty, (const FcChar8 *)launch_filter, launch_filterlen);
+	bar_drawbtn(x, LAUNCH_FILTER_W, launch_filter, launch_filterlen, 0, &bar_tab);
 	XftTextExtentsUtf8(dpy, xftfont, (const FcChar8 *)launch_filter, launch_filterlen, &ext);
 	XSetForeground(dpy, bargc, bar_fg.pixel);
 	XFillRectangle(dpy, barpix, bargc, x + BAR_BTN_PAD + ext.xOff, BAR_PAD, 2, barh - 2*BAR_PAD);
@@ -434,10 +400,7 @@ launcher_draw(void)
 		launch_item_x[launch_nitems] = x;
 		launch_item_w[launch_nitems] = tw;
 		launch_nitems++;
-		sel = (i == launch_sel);
-		XftDrawRect(bardraw, sel ? &bar_sel : &bar_tab, x, 0, (unsigned int)tw, barh);
-		XftDrawStringUtf8(bardraw, sel ? &bar_self : &bar_fg, xftfont,
-			x + BAR_BTN_PAD, ty, (const FcChar8 *)name, nlen);
+		bar_drawbtn(x, tw, name, nlen, i == launch_sel, &bar_tab);
 		x += tw + BAR_GAP;
 	}
 
@@ -457,13 +420,15 @@ static int
 match(const char *s, const char *sub)
 {
 	size_t i, j, sublen;
-	if(!sub[0]) return 1;
+	if(!sub[0])
+		return 1;
 	sublen = strlen(sub);
 	for(i = 0; s[i]; i++){
 		for(j = 0; j < sublen && s[i+j]; j++)
 			if(tolower((unsigned char)s[i+j]) != tolower((unsigned char)sub[j]))
 				break;
-		if(j == sublen) return 1;
+		if(j == sublen)
+			return 1;
 	}
 	return 0;
 }
@@ -475,12 +440,7 @@ launcher_filter(void)
 	for(int i = 0; i < launch_ncmds && launch_nfiltered < MAXCMDS; i++)
 		if(launch_filterlen == 0 || match(launch_cmds[i], launch_filter))
 			launch_filtered[launch_nfiltered++] = i;
-	if(launch_nfiltered == 0)
-		launch_sel = -1;
-	else if(launch_sel >= launch_nfiltered)
-		launch_sel = launch_nfiltered - 1;
-	else if(launch_sel < 0)
-		launch_sel = 0;
+	launch_sel = launch_nfiltered ? 0 : -1;
 	launch_scroll = 0;
 }
 
@@ -496,8 +456,7 @@ launcher_show(void)
 	if(XGrabKeyboard(dpy, root, True, GrabModeAsync, GrabModeAsync, CurrentTime) != GrabSuccess)
 		return;
 	if(XGrabPointer(dpy, root, True,
-		ButtonPressMask|ButtonReleaseMask|PointerMotionMask,
-		GrabModeAsync, GrabModeAsync, None, None,
+		MOUSEMASK, GrabModeAsync, GrabModeAsync, None, None,
 		CurrentTime) != GrabSuccess){
 		XUngrabKeyboard(dpy, CurrentTime);
 		return;
@@ -524,7 +483,7 @@ launcher_key(XKeyEvent *e)
 	KeySym ks;
 	int n;
 
-	n = XLookupString(e, buf, sizeof(buf) - 1, &ks, NULL);
+	n = XLookupString(e, buf, sizeof buf - 1, &ks, NULL);
 
 	if(ks == XK_Escape){
 		launcher_hide();
@@ -533,9 +492,9 @@ launcher_key(XKeyEvent *e)
 	if(ks == XK_Return || ks == XK_KP_Enter){
 		launcher_hide();
 		if(launch_sel >= 0 && launch_sel < launch_nfiltered){
-			spawn(launch_cmds[launch_filtered[launch_sel]]);
+			spawn((char *[]){launch_cmds[launch_filtered[launch_sel]], NULL});
 		} else if(launch_filterlen > 0){
-			spawn(launch_filter);
+			spawn((char *[]){"/bin/sh", "-c", launch_filter, NULL});
 		}
 		return;
 	}
@@ -567,7 +526,7 @@ launcher_key(XKeyEvent *e)
 	}
 
 	if(n == 1 && buf[0] >= ' ' && buf[0] < 127
-	&& launch_filterlen < (int)sizeof(launch_filter) - 1){
+	&& launch_filterlen < (int)sizeof launch_filter - 1){
 		launch_filter[launch_filterlen++] = buf[0];
 		launch_filter[launch_filterlen] = '\0';
 		launcher_filter();
@@ -581,7 +540,7 @@ bar_drawtabs(int x, int tabarea, int rightw)
 	Client *c;
 	const char *name;
 	char trunc[256];
-	int i, tw, tabx, nlen, drawn, ty, maxw, dotw, sel;
+	int i, tw, tabx, nlen, drawn, maxw, dotw;
 
 	bar_ntabs = 0;
 	for(c = clients; c && bar_ntabs < MAXCLIENTS; c = c->next)
@@ -592,11 +551,11 @@ bar_drawtabs(int x, int tabarea, int rightw)
 		return;
 	qsort(bar_tabs, (size_t)bar_ntabs, sizeof(Client *), tabcmp);
 
-	ty = BAR_PAD + xftfont->ascent;
 	dotw = xft_textwidth("..", 2);
 	drawn = 0;
 	tw = (tabarea - (bar_ntabs - 1) * BAR_GAP) / bar_ntabs;
-	if(tw < 30) tw = 30;
+	if(tw < 30)
+		tw = 30;
 	tabx = x;
 
 	for(i = 0; i < bar_ntabs && tabx < (int)barw - rightw; i++){
@@ -604,12 +563,15 @@ bar_drawtabs(int x, int tabarea, int rightw)
 		name = c->label ? c->label : "(unnamed)";
 		nlen = (int)strlen(name);
 		if(nlen > 250)
-			nlen = 250;
+			for(nlen = 250; nlen > 0 && (name[nlen] & 0xC0) == 0x80; nlen--)
+				;
 
-		maxw = tw - 2 * BAR_BTN_PAD;
+		maxw = tw - 2*BAR_BTN_PAD;
 		if(maxw > 0 && xft_textwidth(name, nlen) > maxw){
+			/* back off over UTF-8 continuation bytes */
 			while(nlen > 0 && xft_textwidth(name, nlen) + dotw > maxw)
-				nlen--;
+				while(--nlen > 0 && (name[nlen] & 0xC0) == 0x80)
+					;
 			if(nlen > 0){
 				memcpy(trunc, name, (size_t)nlen);
 				trunc[nlen] = '.';
@@ -627,12 +589,7 @@ bar_drawtabs(int x, int tabarea, int rightw)
 		bar_tab_w[drawn] = tw;
 		bar_tabs[drawn] = c;
 		drawn++;
-
-		sel = (c == current);
-		XftDrawRect(bardraw, sel ? &bar_sel : &bar_tab,
-			tabx, 0, (unsigned int)tw, barh);
-		XftDrawStringUtf8(bardraw, sel ? &bar_self : &bar_fg, xftfont,
-			tabx + BAR_BTN_PAD, ty, (const FcChar8 *)name, nlen);
+		bar_drawbtn(tabx, tw, name, nlen, c == current, &bar_tab);
 		tabx += tw + BAR_GAP;
 	}
 	bar_ntabs = drawn;
@@ -644,38 +601,34 @@ bar_redraw(void)
 	Client *dc;
 	time_t now;
 	struct tm *t;
-	char tbuf[64], bbuf[32], dbuf[2];
-	int x, blen, tlen, rightw, tabarea, statusw, i;
+	char status[96], dbuf[2];
+	int x, slen, rightw, tabarea, statusw, i;
 	int wincnt[NDESKS] = {0};
 
+	if(launch_visible){
+		launcher_draw();
+		return;
+	}
 	now = time(NULL);
-	t = localtime(&now);
-	if(t)
-		strftime(tbuf, sizeof tbuf, TIMEFMT, t);
-	else
-		strcpy(tbuf, "??:??");
-
-	if(bar_batt >= 0)
-		snprintf(bbuf, sizeof bbuf,
-			bar_onac ? "%d%% " : "!%d%% ", bar_batt);
-	else
-		bbuf[0] = '\0';
-
-	blen = (int)strlen(bbuf);
-	tlen = (int)strlen(tbuf);
+	slen = bar_batt < 0 ? 0 : snprintf(status, sizeof status,
+		bar_onac ? "%d%% " : "!%d%% ", bar_batt);
+	if(!(t = localtime(&now))
+	|| !strftime(status + slen, sizeof status - (size_t)slen, TIMEFMT, t))
+		strcpy(status + slen, "??:??");
+	slen = (int)strlen(status);
 
 	XSetForeground(dpy, bargc, bar_bg.pixel);
 	XFillRectangle(dpy, barpix, bargc, 0, 0, barw, barh);
 
 	x = BAR_PAD;
 	bar_run_x = x;
-	bar_run_w = xft_textwidth("Run", 3) + 2 * BAR_BTN_PAD;
+	bar_run_w = xft_textwidth("Run", 3) + 2*BAR_BTN_PAD;
 	bar_drawbtn(x, bar_run_w, "Run", 3, 0, &bar_run);
-	x += bar_run_w + BAR_GAP * 2;
+	x += bar_run_w + 2*BAR_GAP;
 
-	bar_desk_w = xft_textwidth("0", 1) + 2 * BAR_BTN_PAD;
-	bar_exit_w = xft_textwidth("Exit", 4) + 2 * BAR_BTN_PAD;
-	statusw = xft_textwidth(bbuf, blen) + xft_textwidth(tbuf, tlen) + BAR_GAP * 2;
+	bar_desk_w = xft_textwidth("0", 1) + 2*BAR_BTN_PAD;
+	bar_exit_w = xft_textwidth("Exit", 4) + 2*BAR_BTN_PAD;
+	statusw = xft_textwidth(status, slen) + 2*BAR_GAP;
 	rightw = (bar_desk_w + BAR_GAP) * NDESKS + statusw + bar_exit_w + BAR_PAD;
 	tabarea = (int)barw - x - rightw;
 
@@ -695,14 +648,9 @@ bar_redraw(void)
 	}
 
 	bar_status_x = x;
-	if(bbuf[0]){
-		XftDrawStringUtf8(bardraw, &bar_fg, xftfont, x, BAR_PAD + xftfont->ascent,
-			(const FcChar8 *)bbuf, blen);
-		x += xft_textwidth(bbuf, blen);
-	}
 	XftDrawStringUtf8(bardraw, &bar_fg, xftfont, x, BAR_PAD + xftfont->ascent,
-		(const FcChar8 *)tbuf, tlen);
-	x += xft_textwidth(tbuf, tlen) + BAR_GAP * 2;
+		(const FcChar8 *)status, slen);
+	x += statusw;
 
 	bar_exit_x = x;
 	bar_drawbtn(x, bar_exit_w, "Exit", 4, 0, &bar_exit);
@@ -715,30 +663,16 @@ borderorient(Client *c, int x, int y)
 {
 	int fw, fh;
 
-	fw = (int)c->dx + 2 * BORDER;
-	fh = (int)c->dy + 2 * BORDER;
+	fw = (int)c->dx + 2*BORDER;
+	fh = (int)c->dy + 2*BORDER;
 
-	if(x <= BORDER){
-		if(y <= CORNER) return BorderWNW;
-		if(y >= fh - CORNER) return BorderWSW;
-		return BorderW;
-	}
-	if(x >= fw - BORDER){
-		if(y <= CORNER) return BorderENE;
-		if(y >= fh - CORNER) return BorderESE;
-		return BorderE;
-	}
-	if(y <= BORDER){
-		if(x <= CORNER) return BorderNNW;
-		if(x >= fw - CORNER) return BorderNNE;
-		return BorderN;
-	}
-	if(y >= fh - BORDER){
-		if(x <= CORNER) return BorderSSW;
-		if(x >= fw - CORNER) return BorderSSE;
-		return BorderS;
-	}
-	return BorderUnknown;
+	if(x <= BORDER || x >= fw - BORDER)
+		return (x <= BORDER ? TileW : TileE)
+			| (y <= CORNER ? TileN : y >= fh - CORNER ? TileS : 0);
+	if(y <= BORDER || y >= fh - BORDER)
+		return (y <= BORDER ? TileN : TileS)
+			| (x <= CORNER ? TileW : x >= fw - CORNER ? TileE : 0);
+	return TileNone;
 }
 
 static Client *
@@ -811,14 +745,11 @@ getproto(Client *c)
 static void
 sendcmessage(Window w, Atom proto, Atom data)
 {
-	XEvent ev = {0};
+	XEvent ev = { .xclient = {
+		.type = ClientMessage, .window = w, .message_type = proto,
+		.format = 32, .data.l = { (long)data, CurrentTime },
+	} };
 
-	ev.xclient.type = ClientMessage;
-	ev.xclient.window = w;
-	ev.xclient.message_type = proto;
-	ev.xclient.format = 32;
-	ev.xclient.data.l[0] = (long)data;
-	ev.xclient.data.l[1] = CurrentTime;
 	XSendEvent(dpy, w, False, 0, &ev);
 }
 
@@ -834,22 +765,14 @@ setwmstate(Client *c, long state)
 static void
 sendconfig(Client *c)
 {
-	XConfigureEvent ce = {0};
+	XConfigureEvent ce = {
+		.type = ConfigureNotify, .event = c->win, .window = c->win,
+		.x = c->fullscreen ? 0 : c->x,
+		.y = c->fullscreen ? 0 : c->y,
+		.width = (int)(c->fullscreen ? sw : c->dx),
+		.height = (int)(c->fullscreen ? sh : c->dy),
+	};
 
-	ce.type = ConfigureNotify;
-	ce.event = c->win;
-	ce.window = c->win;
-	if(c->fullscreen){
-		ce.x = 0;
-		ce.y = 0;
-		ce.width = (int)sw;
-		ce.height = (int)sh;
-	} else {
-		ce.x = c->x;
-		ce.y = c->y;
-		ce.width = (int)c->dx;
-		ce.height = (int)c->dy;
-	}
 	XSendEvent(dpy, c->win, False, StructureNotifyMask, (XEvent *)&ce);
 }
 
@@ -889,6 +812,14 @@ ewmh_setup(void)
 	ewmh_set(root, net_cur_desk, XA_CARDINAL, 32, &(long){0}, 1);
 	ewmh_set(root, net_workarea, XA_CARDINAL, 32, workarea, 4);
 	ewmh_set(root, net_client_list, XA_WINDOW, 32, NULL, 0);
+}
+
+static void
+setextents(Client *c)
+{
+	long b = c->fullscreen ? 0 : BORDER;
+
+	ewmh_set(c->win, net_frame_ext, XA_CARDINAL, 32, (long[]){b, b, b, b}, 4);
 }
 
 static void
@@ -934,17 +865,22 @@ focus(Client *c)
 }
 
 static void
-promote(Client *c)
+detach(Client *c)
 {
 	Client **pp;
 
-	if(!c || c == clients)
+	for(pp = &clients; *pp && *pp != c; pp = &(*pp)->next)
+		;
+	if(*pp)
+		*pp = c->next;
+}
+
+static void
+promote(Client *c)
+{
+	if(c == clients)
 		return;
-	for(pp = &clients; *pp; pp = &(*pp)->next)
-		if(*pp == c){
-			*pp = c->next;
-			break;
-		}
+	detach(c);
 	c->next = clients;
 	clients = c;
 }
@@ -958,7 +894,7 @@ applylayout(Client *c)
 	} else {
 		XMoveResizeWindow(dpy, c->frame,
 			c->x - BORDER, c->y - BORDER,
-			c->dx + 2 * BORDER, c->dy + 2 * BORDER);
+			c->dx + 2*BORDER, c->dy + 2*BORDER);
 		XMoveResizeWindow(dpy, c->win, BORDER, BORDER, c->dx, c->dy);
 	}
 	sendconfig(c);
@@ -990,11 +926,11 @@ switch_to(int n)
 		else
 			XUnmapWindow(dpy, c->frame);
 	}
-	focus(deskfocus[curdesk]);
+	focus(deskfocus[curdesk] ? deskfocus[curdesk] : topclient());
 }
 
 static void
-sendtodesktop(Client *c, int n)
+sendtodesktop(Client *c, int n, int follow)
 {
 	if(!c || n < 0 || n >= NDESKS || n == curdesk)
 		return;
@@ -1004,14 +940,15 @@ sendtodesktop(Client *c, int n)
 	if(current == c)
 		focus(topclient());
 	deskfocus[n] = c;
-	switch_to(n);
+	if(follow)
+		switch_to(n);
 }
 
 static void
 clampframe(int *x, int *y, unsigned int *dx, unsigned int *dy)
 {
-	*dx = MAX(*dx, MINSIZE + 2*BORDER);
-	*dy = MAX(*dy, MINSIZE + 2*BORDER);
+	*dx = CLAMP(*dx, MINSIZE + 2*BORDER, sw);
+	*dy = CLAMP(*dy, MINSIZE + 2*BORDER, sh - barh);
 	*x = CLAMP(*x, 0, (int)(sw - *dx));
 	*y = CLAMP(*y, (int)barh, (int)(sh - *dy));
 }
@@ -1025,6 +962,10 @@ getprop(Window w, Atom prop, Atom type, unsigned char **ret)
 	if(XGetWindowProperty(dpy, w, prop, 0, 32, False, type,
 		&rtype, &fmt, &n, &after, ret) != Success || !*ret)
 		return 0;
+	if(!n){
+		XFree(*ret);
+		*ret = NULL;
+	}
 	return (int)n;
 }
 
@@ -1067,8 +1008,10 @@ manage(Window w)
 
 	if(!XGetWindowAttributes(dpy, w, &wa) || wa.override_redirect)
 		return NULL;
-	if(isdock(w))
+	if(isdock(w)){
+		XMapWindow(dpy, w);
 		return NULL;
+	}
 	c = winclient(w);
 	if(c)
 		return c;
@@ -1112,11 +1055,12 @@ manage(Window w)
 
 	c->frame = XCreateWindow(dpy, root,
 		c->x - BORDER, c->y - BORDER,
-		c->dx + 2 * BORDER, c->dy + 2 * BORDER,
+		c->dx + 2*BORDER, c->dy + 2*BORDER,
 		0, CopyFromParent, InputOutput, CopyFromParent,
 		CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
 
-	c->reparenting = 1;
+	/* reparenting a mapped window unmaps it; an unmapped one makes no noise */
+	c->reparenting = wa.map_state == IsViewable;
 	XAddToSaveSet(dpy, w);
 	XReparentWindow(dpy, w, c->frame, BORDER, BORDER);
 	XResizeWindow(dpy, w, c->dx, c->dy);
@@ -1129,7 +1073,7 @@ manage(Window w)
 	c->next = clients;
 	clients = c;
 	setwmstate(c, NormalState);
-	ewmh_set(c->win, net_frame_ext, XA_CARDINAL, 32, (long[]){BORDER,BORDER,BORDER,BORDER}, 4);
+	setextents(c);
 	ewmh_set(c->win, net_wm_desk, XA_CARDINAL, 32, &(long){c->virt}, 1);
 	ewmh_updateclients();
 	focus(c);
@@ -1141,13 +1085,7 @@ manage(Window w)
 static void
 unmanage(Client *c)
 {
-	Client **pp, *old = c;
-
-	for(pp = &clients; *pp; pp = &(*pp)->next)
-		if(*pp == c){
-			*pp = c->next;
-			break;
-		}
+	detach(c);
 	for(int i = 0; i < NDESKS; i++)
 		if(deskfocus[i] == c)
 			deskfocus[i] = NULL;
@@ -1158,15 +1096,13 @@ unmanage(Client *c)
 		focus(topclient());
 	} else
 		bar_redraw();
-	free(old->label);
-	free(old);
+	free(c->label);
+	free(c);
 }
 
 static void
 closeclient(Client *c)
 {
-	if(!c)
-		return;
 	if(c->proto & Pdelete)
 		sendcmessage(c->win, wm_protocols, wm_delete);
 	else
@@ -1174,21 +1110,36 @@ closeclient(Client *c)
 }
 
 static void
-clearsnap(Client *c)
-{
-	c->tiled = TileNone;
-	c->fullscreen = 0;
-}
-
-static void
 savegeom(Client *c)
 {
-	if(!c->tiled && !c->fullscreen){
+	if(!c->tiled){
 		c->ox = c->x;
 		c->oy = c->y;
 		c->odx = c->dx;
 		c->ody = c->dy;
 	}
+}
+
+static void
+setfullscreen(Client *c, int fs)
+{
+	if(fs == c->fullscreen)
+		return;
+	c->fullscreen = fs;
+	if(fs)
+		ewmh_set(c->win, net_wm_state, XA_ATOM, 32, &net_wm_state_fs, 1);
+	else
+		XDeleteProperty(dpy, c->win, net_wm_state);
+	setextents(c);
+	applylayout(c);
+	raisebar();
+}
+
+static void
+clearsnap(Client *c)
+{
+	c->tiled = c->otiled = TileNone;
+	setfullscreen(c, 0);
 }
 
 static void
@@ -1200,72 +1151,43 @@ restoregeom(Client *c)
 	c->dy = c->ody;
 }
 
-static int
-edgezone(int x, int y)
-{
-	int at_left = x < EDGE_SNAP;
-	int at_right = x >= (int)sw - EDGE_SNAP;
-	int at_top = y < (int)barh + EDGE_SNAP;
-	int at_bottom = y >= (int)sh - EDGE_SNAP;
-
-	if(at_top && at_left) return TileNW;
-	if(at_top && at_right) return TileNE;
-	if(at_bottom && at_left) return TileSW;
-	if(at_bottom && at_right) return TileSE;
-	if(at_top) return TileN;
-	if(at_bottom) return TileS;
-	if(at_left) return TileW;
-	if(at_right) return TileE;
-	return TileNone;
-}
-
 static void
 tilegeom(int dir, int *nx, int *ny, unsigned int *ndx, unsigned int *ndy)
 {
-	unsigned int hw = sw / 2 - 2 * BORDER;
-	unsigned int hh = (sh - barh) / 2 - 2 * BORDER;
-	int mx = (int)sw / 2 + BORDER;
-	int my = (int)barh + (int)(sh - barh) / 2 + BORDER;
-
 	*nx = BORDER;
 	*ny = (int)barh + BORDER;
-	*ndx = sw - 2 * BORDER;
-	*ndy = sh - barh - 2 * BORDER;
-
-	switch(dir){
-	case TileN:  *ndy = hh; break;
-	case TileS:  *ny = my; *ndy = hh; break;
-	case TileW:  *ndx = hw; break;
-	case TileE:  *nx = mx; *ndx = hw; break;
-	case TileNW: *ndx = hw; *ndy = hh; break;
-	case TileNE: *nx = mx; *ndx = hw; *ndy = hh; break;
-	case TileSW: *ny = my; *ndx = hw; *ndy = hh; break;
-	case TileSE: *nx = mx; *ny = my; *ndx = hw; *ndy = hh; break;
+	*ndx = sw - 2*BORDER;
+	*ndy = sh - barh - 2*BORDER;
+	if(!(dir & TileE) != !(dir & TileW)){	/* one side: half width */
+		*ndx = sw / 2 - 2*BORDER;
+		if(dir & TileE)
+			*nx = (int)sw / 2 + BORDER;
+	}
+	if(!(dir & TileN) != !(dir & TileS)){
+		*ndy = (sh - barh) / 2 - 2*BORDER;
+		if(dir & TileS)
+			*ny = (int)barh + (int)(sh - barh) / 2 + BORDER;
 	}
 }
 
 static void
 tile(Client *c, int dir)
 {
-	int nx, ny;
-	unsigned int ndx, ndy;
-
-	if(!c || c->fullscreen)
+	if(c->fullscreen)
 		return;
 	if(c->tiled == dir){
-		restoregeom(c);
-		c->tiled = TileNone;
+		dir = c->otiled;	/* back to the tile underneath, else float */
+		c->otiled = TileNone;
 	} else {
 		savegeom(c);
-		tilegeom(dir, &nx, &ny, &ndx, &ndy);
-		c->x = nx;
-		c->y = ny;
-		c->dx = ndx;
-		c->dy = ndy;
-		c->tiled = dir;
+		c->otiled = c->tiled;
 	}
+	if(dir == TileNone)
+		restoregeom(c);
+	else
+		tilegeom(dir, &c->x, &c->y, &c->dx, &c->dy);
+	c->tiled = dir;
 	applylayout(c);
-	raisebar();
 }
 
 static void
@@ -1275,8 +1197,10 @@ outline_show(int x, int y, unsigned int w, unsigned int h)
 	XMoveResizeWindow(dpy, swout[1], x, y+(int)h-BORDER, MAX(w, 1), BORDER);
 	XMoveResizeWindow(dpy, swout[2], x, y, BORDER, MAX(h, 1));
 	XMoveResizeWindow(dpy, swout[3], x+(int)w-BORDER, y, BORDER, MAX(h, 1));
-	for(int i = 0; i < 4; i++)
+	for(int i = 0; i < 4; i++){
 		XMapRaised(dpy, swout[i]);
+		XClearWindow(dpy, swout[i]);	/* a move copies old pixels; repaint them */
+	}
 }
 
 static void
@@ -1284,6 +1208,13 @@ outline_hide(void)
 {
 	for(int i = 0; i < 4; i++)
 		XUnmapWindow(dpy, swout[i]);
+}
+
+static int
+grabpointer(Cursor cur)
+{
+	return XGrabPointer(dpy, root, False, MOUSEMASK, GrabModeAsync,
+		GrabModeAsync, root, cur, CurrentTime) == GrabSuccess;
 }
 
 static Window
@@ -1299,40 +1230,30 @@ make_outline_bar(void)
 }
 
 static int
-dosweep(int have_origin, int sx, int sy,
-	int *rx, int *ry, unsigned int *rdx, unsigned int *rdy)
+dosweep(XButtonEvent *start, int *rx, int *ry, unsigned int *rdx, unsigned int *rdy)
 {
 	XEvent ev;
-	int bx = 0, by = 0, drawn = 0, done = 0;
+	int sx, sy, bx = 0, by = 0, drawn = 0, big;
 	unsigned int bdx = 0, bdy = 0;
 
-	if(XGrabPointer(dpy, root, False,
-		ButtonPressMask|ButtonReleaseMask|PointerMotionMask,
-		GrabModeAsync, GrabModeAsync, root, c_sweep,
-		CurrentTime) != GrabSuccess)
+	if(!grabpointer(c_sweep))
 		return 0;
 
-	XSync(dpy, False);
-	while(XCheckMaskEvent(dpy, ButtonReleaseMask|ButtonPressMask, &ev))
-		;
-
-	if(!have_origin){
-		while(!done){
-			XMaskEvent(dpy, ButtonPressMask|ButtonReleaseMask
-				|PointerMotionMask, &ev);
-			if(ev.type == ButtonPress){
-				sx = ev.xbutton.x_root;
-				sy = ev.xbutton.y_root;
-				done = 1;
-			}
-		}
-		done = 0;
+	if(start){
+		sx = start->x_root;
+		sy = start->y_root;
+	} else {
+		XSync(dpy, False);
+		while(XCheckMaskEvent(dpy, ButtonReleaseMask|ButtonPressMask, &ev))
+			;
+		do
+			XMaskEvent(dpy, MOUSEMASK, &ev);
+		while(ev.type != ButtonPress);
+		sx = ev.xbutton.x_root;
+		sy = ev.xbutton.y_root;
 	}
-	while(!done){
-		XMaskEvent(dpy, ButtonPressMask|ButtonReleaseMask
-			|PointerMotionMask, &ev);
-		switch(ev.type){
-		case MotionNotify: {
+	while(XMaskEvent(dpy, MOUSEMASK, &ev), ev.type != ButtonRelease){
+		if(ev.type == MotionNotify){
 			int x1 = MIN(sx, ev.xmotion.x_root);
 			int y1 = MIN(sy, ev.xmotion.y_root);
 			int x2 = MAX(sx, ev.xmotion.x_root);
@@ -1341,22 +1262,15 @@ dosweep(int have_origin, int sx, int sy,
 			bx = x1; by = y1;
 			bdx = (unsigned int)(x2 - x1);
 			bdy = (unsigned int)(y2 - y1);
+			/* before clampframe pads it out to MINSIZE */
+			big = bdx >= 2*BORDER + MINSIZE && bdy >= 2*BORDER + MINSIZE;
 			clampframe(&bx, &by, &bdx, &bdy);
-			if(bdx >= 2*BORDER && bdy >= 2*BORDER){
+			if(big)
 				outline_show(bx, by, bdx, bdy);
-				drawn = 1;
-			} else if(drawn){
+			else if(drawn)
 				outline_hide();
-				drawn = 0;
-			}
+			drawn = big;
 			XFlush(dpy);
-			break;
-		}
-		case ButtonRelease:
-			done = 1;
-			break;
-		case ButtonPress:
-			break;
 		}
 	}
 
@@ -1364,7 +1278,7 @@ dosweep(int have_origin, int sx, int sy,
 		outline_hide();
 	XUngrabPointer(dpy, CurrentTime);
 
-	if(bdx < 2*BORDER + MINSIZE || bdy < 2*BORDER + MINSIZE)
+	if(!drawn)
 		return 0;
 
 	*rx = bx;
@@ -1380,8 +1294,8 @@ setsweep(int bx, int by, unsigned int bdx, unsigned int bdy)
 	clampframe(&bx, &by, &bdx, &bdy);
 	sweep_x = bx + BORDER;
 	sweep_y = by + BORDER;
-	sweep_dx = bdx - 2 * BORDER;
-	sweep_dy = bdy - 2 * BORDER;
+	sweep_dx = bdx - 2*BORDER;
+	sweep_dy = bdy - 2*BORDER;
 	sweep_pending = time(NULL);
 }
 
@@ -1391,18 +1305,15 @@ reshapeclient(Client *c)
 	int bx, by;
 	unsigned int bdx, bdy;
 
-	if(!c)
-		return;
-	if(!dosweep(0, 0, 0, &bx, &by, &bdx, &bdy))
+	if(!dosweep(NULL, &bx, &by, &bdx, &bdy))
 		return;
 	c->x = bx + BORDER;
 	c->y = by + BORDER;
-	c->dx = bdx - 2 * BORDER;
-	c->dy = bdy - 2 * BORDER;
+	c->dx = bdx - 2*BORDER;
+	c->dy = bdy - 2*BORDER;
 	clampgeom(c);
 	clearsnap(c);
 	applylayout(c);
-	raisebar();
 }
 
 static void
@@ -1413,51 +1324,56 @@ pullclient(Client *c, int bl, XButtonEvent *start)
 	int bx = ox - BORDER, by = oy - BORDER;
 	unsigned int odx = c->dx, ody = c->dy;
 	unsigned int bdx = odx + 2*BORDER, bdy = ody + 2*BORDER;
+	int moved = 0;
 
-	if(XGrabPointer(dpy, root, False,
-		ButtonPressMask|ButtonReleaseMask|PointerMotionMask,
-		GrabModeAsync, GrabModeAsync, root,
-		c_border[bl], CurrentTime) != GrabSuccess)
+	if(!grabpointer(c_border[bl]))
 		return;
 
 	outline_show(bx, by, bdx, bdy);
 
 	for(;;){
-		XMaskEvent(dpy, ButtonPressMask|ButtonReleaseMask
-			|PointerMotionMask, &ev);
+		XMaskEvent(dpy, MOUSEMASK, &ev);
 		if(ev.type == MotionNotify){
 			int ddx = ev.xmotion.x_root - cx;
 			int ddy = ev.xmotion.y_root - cy;
 			int nx = ox, ny = oy;
 			int ndx = (int)odx, ndy = (int)ody;
 
-			clearsnap(c);
-
-			switch(bl){
-			case BorderN:
-				ny = oy+ddy; ndy = (int)ody-ddy; break;
-			case BorderS:
-				ndy = (int)ody+ddy; break;
-			case BorderE:
-				ndx = (int)odx+ddx; break;
-			case BorderW:
-				nx = ox+ddx; ndx = (int)odx-ddx; break;
-			case BorderNNW: case BorderWNW:
+			moved = 1;
+			if(bl & TileW){
 				nx = ox+ddx; ndx = (int)odx-ddx;
-				ny = oy+ddy; ndy = (int)ody-ddy; break;
-			case BorderNNE: case BorderENE:
+			}
+			if(bl & TileE)
 				ndx = (int)odx+ddx;
-				ny = oy+ddy; ndy = (int)ody-ddy; break;
-			case BorderSSE: case BorderESE:
-				ndx = (int)odx+ddx;
-				ndy = (int)ody+ddy; break;
-			case BorderSSW: case BorderWSW:
-				nx = ox+ddx; ndx = (int)odx-ddx;
-				ndy = (int)ody+ddy; break;
+			if(bl & TileN){
+				ny = oy+ddy; ndy = (int)ody-ddy;
+			}
+			if(bl & TileS)
+				ndy = (int)ody+ddy;
+			if(nx < BORDER){
+				ndx -= BORDER - nx;
+				nx = BORDER;
+			}
+			if(ny < (int)barh + BORDER){
+				ndy -= (int)barh + BORDER - ny;
+				ny = (int)barh + BORDER;
+			}
+			ndx = MIN(ndx, (int)sw - BORDER - nx);
+			ndy = MIN(ndy, (int)sh - BORDER - ny);
+			/* pin the far edge, rather than shoving it along */
+			if(ndx < MINSIZE){
+				if(nx != ox)
+					nx += ndx - MINSIZE;
+				ndx = MINSIZE;
+			}
+			if(ndy < MINSIZE){
+				if(ny != oy)
+					ny += ndy - MINSIZE;
+				ndy = MINSIZE;
 			}
 			bx = nx - BORDER; by = ny - BORDER;
-			bdx = ndx > 0 ? (unsigned int)ndx + 2*BORDER : 2*BORDER;
-			bdy = ndy > 0 ? (unsigned int)ndy + 2*BORDER : 2*BORDER;
+			bdx = (unsigned int)ndx + 2*BORDER;
+			bdy = (unsigned int)ndy + 2*BORDER;
 			clampframe(&bx, &by, &bdx, &bdy);
 			outline_show(bx, by, bdx, bdy);
 			XFlush(dpy);
@@ -1466,12 +1382,13 @@ pullclient(Client *c, int bl, XButtonEvent *start)
 			break;
 		} else if(ev.type == ButtonRelease){
 			outline_hide();
+			if(moved)
+				clearsnap(c);
 			c->x = bx + BORDER;
 			c->y = by + BORDER;
 			c->dx = bdx - 2*BORDER;
 			c->dy = bdy - 2*BORDER;
 			applylayout(c);
-			raisebar();
 			break;
 		}
 	}
@@ -1482,51 +1399,36 @@ static void
 moveclient(Client *c, XButtonEvent *start)
 {
 	XEvent ev;
-	int ox, oy, mx, my, bx, by, zone, tx, ty;
-	unsigned int bdx, bdy, tdx, tdy;
+	int ox, oy, mx, my, bx, by, moved = 0;
+	unsigned int bdx, bdy;
 
-	if(!c)
-		return;
 	ox = c->x; oy = c->y;
 	mx = start->x_root; my = start->y_root;
 	bx = ox - BORDER; by = oy - BORDER;
 	bdx = c->dx + 2*BORDER; bdy = c->dy + 2*BORDER;
-	zone = TileNone;
 
-	if(XGrabPointer(dpy, root, False,
-		ButtonPressMask|ButtonReleaseMask|PointerMotionMask,
-		GrabModeAsync, GrabModeAsync, root, c_box,
-		CurrentTime) != GrabSuccess)
+	if(!grabpointer(c_box))
 		return;
 
 	outline_show(bx, by, bdx, bdy);
 
 	for(;;){
-		XMaskEvent(dpy, ButtonPressMask|ButtonReleaseMask
-			|PointerMotionMask, &ev);
+		XMaskEvent(dpy, MOUSEMASK, &ev);
 		if(ev.type == MotionNotify){
 			bx = ox + (ev.xmotion.x_root - mx) - BORDER;
 			by = oy + (ev.xmotion.y_root - my) - BORDER;
 			clampframe(&bx, &by, &bdx, &bdy);
-			zone = edgezone(ev.xmotion.x_root, ev.xmotion.y_root);
-			if(zone != TileNone){
-				tilegeom(zone, &tx, &ty, &tdx, &tdy);
-				outline_show(tx - BORDER, ty - BORDER, tdx + 2*BORDER, tdy + 2*BORDER);
-			} else {
-				outline_show(bx, by, bdx, bdy);
-			}
+			outline_show(bx, by, bdx, bdy);
 			XFlush(dpy);
+			moved = 1;
 		} else if(ev.type == ButtonRelease){
 			outline_hide();
-			if(zone != TileNone){
-				tile(c, zone);
-			} else {
+			if(moved){
 				clearsnap(c);
 				c->x = bx + BORDER;
 				c->y = by + BORDER;
 				XMoveWindow(dpy, c->frame, bx, by);
 				sendconfig(c);
-				raisebar();
 			}
 			break;
 		} else if(ev.type == ButtonPress){
@@ -1538,15 +1440,15 @@ moveclient(Client *c, XButtonEvent *start)
 }
 
 static void
-sweepnew(void)
+sweepnew(XButtonEvent *start)
 {
 	int bx, by;
 	unsigned int bdx, bdy;
 
-	if(!dosweep(0, 0, 0, &bx, &by, &bdx, &bdy))
+	if(!dosweep(start, &bx, &by, &bdx, &bdy))
 		return;
 	setsweep(bx, by, bdx, bdy);
-	spawn(TERM);
+	spawn((char *[]){"/bin/sh", "-c", TERM, NULL});
 }
 
 static Client *
@@ -1562,8 +1464,8 @@ static void
 buttonpress(XButtonEvent *e)
 {
 	Client *c;
-	const char *cmd;
-	int bl, i, px, py, old_fx, old_fy, idx, bx, by;
+	char *cmd;
+	int bl, i, idx, bx, by;
 	unsigned int btn, bdx, bdy;
 
 	btn = e->button;
@@ -1578,9 +1480,9 @@ buttonpress(XButtonEvent *e)
 			if(idx >= 0 && idx < launch_nfiltered){
 				cmd = launch_cmds[launch_filtered[idx]];
 				launcher_hide();
-				if(btn == Button3 && dosweep(0, 0, 0, &bx, &by, &bdx, &bdy))
+				if(btn == Button3 && dosweep(NULL, &bx, &by, &bdx, &bdy))
 					setsweep(bx, by, bdx, bdy);
-				spawn(cmd);
+				spawn((char *[]){cmd, NULL});
 				return;
 			}
 			if(e->x < LAUNCH_FILTER_W + BAR_GAP + BAR_GAP)
@@ -1599,15 +1501,8 @@ buttonpress(XButtonEvent *e)
 			if(e->x >= bar_desk_x[i] && e->x < bar_desk_x[i] + bar_desk_w){
 				if(btn == Button1)
 					switch_to(i);
-				else if(btn == Button2 && current && i != curdesk){
-					current->virt = i;
-					ewmh_set(current->win, net_wm_desk, XA_CARDINAL, 32, &(long){i}, 1);
-					XUnmapWindow(dpy, current->frame);
-					deskfocus[i] = current;
-					ewmh_updateclients();
-					focus(topclient());
-				} else if(btn == Button3)
-					sendtodesktop(current, i);
+				else if(btn == Button2 || btn == Button3)
+					sendtodesktop(current, i, btn == Button3);
 				return;
 			}
 		}
@@ -1616,17 +1511,7 @@ buttonpress(XButtonEvent *e)
 				running = 0;
 			return;
 		}
-		if(e->x >= bar_status_x && e->x < bar_exit_x){
-			if(btn == Button4)
-				switch_to((curdesk + NDESKS - 1) % NDESKS);
-			else if(btn == Button5)
-				switch_to((curdesk + 1) % NDESKS);
-			else
-				sweepnew();
-			return;
-		}
-		c = bar_hittest(e->x);
-		if(c){
+		if(e->x < bar_status_x && (c = bar_hittest(e->x))){
 			switch(btn){
 			case Button1: tile(c, TileMax); break;
 			case Button2: closeclient(c); break;
@@ -1634,22 +1519,11 @@ buttonpress(XButtonEvent *e)
 			}
 			return;
 		}
-		if(btn == Button4)
-			switch_to((curdesk + NDESKS - 1) % NDESKS);
-		else if(btn == Button5)
-			switch_to((curdesk + 1) % NDESKS);
-		else
-			sweepnew();
-		return;
 	}
 
-	if(e->window == root){
-		if(btn == Button4)
-			switch_to((curdesk + NDESKS - 1) % NDESKS);
-		else if(btn == Button5)
-			switch_to((curdesk + 1) % NDESKS);
-		else
-			sweepnew();
+	if(e->window == barwin || e->window == root){
+		if(btn == Button1)
+			sweepnew(e);
 		return;
 	}
 
@@ -1665,20 +1539,14 @@ buttonpress(XButtonEvent *e)
 	if(!c)
 		return;
 	bl = borderorient(c, e->x, e->y);
-	if(bl != BorderUnknown){
+	if(bl != TileNone){
 		if(btn == Button1){
 			if(e->window == last_click_win
 			&& e->time - last_click_time < DBLCLICK_MS){
-				px = e->x_root;
-				py = e->y_root;
-				old_fx = c->x - BORDER;
-				old_fy = c->y - BORDER;
 				last_click_time = 0;
 				last_click_win = None;
-				tile(c, border2tile[bl]);
-				XWarpPointer(dpy, None, root, 0, 0, 0, 0,
-					px - old_fx + (c->x - BORDER),
-					py - old_fy + (c->y - BORDER));
+				tile(c, bl);
+				XWarpPointer(dpy, None, c->frame, 0, 0, 0, 0, e->x, e->y);
 				return;
 			}
 			last_click_time = e->time;
@@ -1701,6 +1569,10 @@ motionnotify(XMotionEvent *e)
 	Client *c;
 	int bl, idx;
 
+	if(launch_visible && e->window != barwin){
+		launcher_hide();
+		return;
+	}
 	if(e->window == barwin){
 		if(launch_visible){
 			idx = launcher_hittest(e->x);
@@ -1718,17 +1590,10 @@ motionnotify(XMotionEvent *e)
 	if(!c)
 		return;
 	bl = borderorient(c, e->x, e->y);
-	if(bl == BorderUnknown)
-		XUndefineCursor(dpy, c->frame);
-	else
-		XDefineCursor(dpy, c->frame, c_border[bl]);
-}
-
-static void
-keypress(XKeyEvent *e)
-{
-	if(launch_visible)
-		launcher_key(e);
+	if(bl != c->cursor){
+		c->cursor = bl;
+		XDefineCursor(dpy, c->frame, c_border[bl]);	/* c_border[TileNone] is None */
+	}
 }
 
 static void
@@ -1820,17 +1685,7 @@ clientmessage(XClientMessageEvent *e)
 		fs = e->data.l[0] == StateAdd || (e->data.l[0] == StateToggle && !c->fullscreen);
 		if(fs == c->fullscreen)
 			return;
-		if(fs)
-			savegeom(c);
-		c->fullscreen = fs;
-		if(fs){
-			ewmh_set(c->win, net_wm_state, XA_ATOM, 32, &net_wm_state_fs, 1);
-			ewmh_set(c->win, net_frame_ext, XA_CARDINAL, 32, (long[]){0,0,0,0}, 4);
-		} else {
-			XDeleteProperty(dpy, c->win, net_wm_state);
-			ewmh_set(c->win, net_frame_ext, XA_CARDINAL, 32, (long[]){BORDER,BORDER,BORDER,BORDER}, 4);
-		}
-		applylayout(c);
+		setfullscreen(c, fs);
 		focus(c);
 	}
 }
@@ -1848,7 +1703,8 @@ scan(void)
 		if(XGetWindowAttributes(dpy, wins[i], &wa)
 		&& !wa.override_redirect && wa.map_state == IsViewable)
 			manage(wins[i]);
-	if(wins) XFree(wins);
+	if(wins)
+		XFree(wins);
 }
 
 static void
@@ -1869,7 +1725,7 @@ setup_bar(void)
 	bar_desk[3] = getxftcolor(COL_BAR_DESK3);
 
 	barw = sw;
-	barh = (unsigned int)(xftfont->ascent + xftfont->descent) + BAR_PAD * 2;
+	barh = (unsigned int)(xftfont->ascent + xftfont->descent) + 2*BAR_PAD;
 
 	wa.override_redirect = True;
 	wa.background_pixel = bar_bg.pixel;
@@ -1892,9 +1748,6 @@ setup_bar(void)
 
 	XMapRaised(dpy, barwin);
 	initbattery();
-	readbattery();
-	bar_redraw();
-	bar_deadline = time(NULL) + BAR_REFRESH;
 }
 
 static void
@@ -1907,31 +1760,34 @@ setup(void)
 	sw = (unsigned int)DisplayWidth(dpy, screen);
 	sh = (unsigned int)DisplayHeight(dpy, screen);
 
+	XSetErrorHandler(otherwm);
+	XSelectInput(dpy, root, SubstructureRedirectMask);
+	XSync(dpy, False);
 	XSetErrorHandler(handler);
 
 	wm_protocols  = XInternAtom(dpy, "WM_PROTOCOLS", False);
 	wm_delete     = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
 	wm_take_focus = XInternAtom(dpy, "WM_TAKE_FOCUS", False);
 	wm_state      = XInternAtom(dpy, "WM_STATE", False);
-	net_supported   = XInternAtom(dpy, "_NET_SUPPORTED", False);
-	net_supporting  = XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False);
-	net_client_list = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
-	net_active      = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
-	net_num_desks   = XInternAtom(dpy, "_NET_NUMBER_OF_DESKTOPS", False);
-	net_cur_desk    = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
-	net_wm_desk     = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
-	net_workarea    = XInternAtom(dpy, "_NET_WORKAREA", False);
-	net_wm_name     = XInternAtom(dpy, "_NET_WM_NAME", False);
-	net_wm_state    = XInternAtom(dpy, "_NET_WM_STATE", False);
-	net_wm_state_fs = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
-	net_frame_ext   = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
-	net_wm_type     = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
-	net_wm_type_dock   = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
-	utf8_string     = XInternAtom(dpy, "UTF8_STRING", False);
+	net_supported    = XInternAtom(dpy, "_NET_SUPPORTED", False);
+	net_supporting   = XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False);
+	net_client_list  = XInternAtom(dpy, "_NET_CLIENT_LIST", False);
+	net_active       = XInternAtom(dpy, "_NET_ACTIVE_WINDOW", False);
+	net_num_desks    = XInternAtom(dpy, "_NET_NUMBER_OF_DESKTOPS", False);
+	net_cur_desk     = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
+	net_wm_desk      = XInternAtom(dpy, "_NET_WM_DESKTOP", False);
+	net_workarea     = XInternAtom(dpy, "_NET_WORKAREA", False);
+	net_wm_name      = XInternAtom(dpy, "_NET_WM_NAME", False);
+	net_wm_state     = XInternAtom(dpy, "_NET_WM_STATE", False);
+	net_wm_state_fs  = XInternAtom(dpy, "_NET_WM_STATE_FULLSCREEN", False);
+	net_frame_ext    = XInternAtom(dpy, "_NET_FRAME_EXTENTS", False);
+	net_wm_type      = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+	net_wm_type_dock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
+	utf8_string      = XInternAtom(dpy, "UTF8_STRING", False);
 
-	col_active   = getcolor(COL_ACTIVE);
-	col_inactive = getcolor(COL_INACTIVE);
-	col_red      = getcolor(COL_SWEEP_BD);
+	col_active   = getxftcolor(COL_ACTIVE).pixel;
+	col_inactive = getxftcolor(COL_INACTIVE).pixel;
+	col_red      = getxftcolor(COL_SWEEP_BD).pixel;
 
 	xftfont = XftFontOpenName(dpy, screen, XFTFONT);
 	if(!xftfont)
@@ -1941,23 +1797,23 @@ setup(void)
 	c_sweep = makecursor(&sweepdata);
 	c_box   = makecursor(&boxdata);
 
-	c_border[BorderN]   = XCreateFontCursor(dpy, XC_top_side);
-	c_border[BorderE]   = XCreateFontCursor(dpy, XC_right_side);
-	c_border[BorderS]   = XCreateFontCursor(dpy, XC_bottom_side);
-	c_border[BorderW]   = XCreateFontCursor(dpy, XC_left_side);
-	c_border[BorderNNE] = c_border[BorderENE] = XCreateFontCursor(dpy, XC_top_right_corner);
-	c_border[BorderSSE] = c_border[BorderESE] = XCreateFontCursor(dpy, XC_bottom_right_corner);
-	c_border[BorderSSW] = c_border[BorderWSW] = XCreateFontCursor(dpy, XC_bottom_left_corner);
-	c_border[BorderNNW] = c_border[BorderWNW] = XCreateFontCursor(dpy, XC_top_left_corner);
+	c_border[TileN]         = XCreateFontCursor(dpy, XC_top_side);
+	c_border[TileE]         = XCreateFontCursor(dpy, XC_right_side);
+	c_border[TileS]         = XCreateFontCursor(dpy, XC_bottom_side);
+	c_border[TileW]         = XCreateFontCursor(dpy, XC_left_side);
+	c_border[TileN | TileE] = XCreateFontCursor(dpy, XC_top_right_corner);
+	c_border[TileS | TileE] = XCreateFontCursor(dpy, XC_bottom_right_corner);
+	c_border[TileS | TileW] = XCreateFontCursor(dpy, XC_bottom_left_corner);
+	c_border[TileN | TileW] = XCreateFontCursor(dpy, XC_top_left_corner);
 
 	for(int i = 0; i < 4; i++)
 		swout[i] = make_outline_bar();
 
 	wa.cursor = c_arrow;
 	wa.event_mask = SubstructureRedirectMask | SubstructureNotifyMask
-		| ButtonPressMask | PropertyChangeMask;
+		| ButtonPressMask | ButtonReleaseMask | PropertyChangeMask;
 	XChangeWindowAttributes(dpy, root, CWCursor | CWEventMask, &wa);
-	XSetWindowBackground(dpy, root, getcolor(COL_ROOT_BG));
+	XSetWindowBackground(dpy, root, getxftcolor(COL_ROOT_BG).pixel);
 	XClearWindow(dpy, root);
 
 	signal(SIGCHLD, sigchld);
@@ -1972,38 +1828,9 @@ setup(void)
 static void
 cleanup(void)
 {
-	Client *c, *next;
-
-	for(c = clients; c; c = next){
-		next = c->next;
-		XReparentWindow(dpy, c->win, root, c->x, c->y);
-		XRemoveFromSaveSet(dpy, c->win);
-		XDestroyWindow(dpy, c->frame);
-		free(c->label);
-		free(c);
-	}
 	XDeleteProperty(dpy, root, net_supported);
 	XDeleteProperty(dpy, root, net_supporting);
 	XDeleteProperty(dpy, root, net_client_list);
-	XDestroyWindow(dpy, wmcheck);
-	closebattery();
-	for(int i = 0; i < launch_ncmds; i++)
-		free(launch_cmds[i]);
-
-	for(int i = 0; i < 4; i++)
-		XDestroyWindow(dpy, swout[i]);
-	XftDrawDestroy(bardraw);
-	XFreePixmap(dpy, barpix);
-	XFreeGC(dpy, bargc);
-	XDestroyWindow(dpy, barwin);
-	XftFontClose(dpy, xftfont);
-	XFreeCursor(dpy, c_arrow);
-	XFreeCursor(dpy, c_sweep);
-	XFreeCursor(dpy, c_box);
-	for(int i = BorderN; i < NBorder; i++)
-		if(c_border[i] && c_border[i] != c_border[i-1])
-			XFreeCursor(dpy, c_border[i]);
-
 	XSetInputFocus(dpy, PointerRoot, RevertToPointerRoot, CurrentTime);
 	XCloseDisplay(dpy);
 }
@@ -2024,14 +1851,16 @@ run(void)
 		if(now >= bar_deadline){
 			readbattery();
 			bar_redraw();
-			bar_deadline = now + BAR_REFRESH;
+			bar_deadline = now - now % BAR_REFRESH + BAR_REFRESH;
 		}
 
 		while(XPending(dpy)){
 			XNextEvent(dpy, &ev);
 			switch(ev.type){
 			case KeyPress:
-				keypress(&ev.xkey); break;
+				if(launch_visible)
+					launcher_key(&ev.xkey);
+				break;
 			case ButtonPress:
 				buttonpress(&ev.xbutton); break;
 			case MapRequest:
@@ -2055,9 +1884,12 @@ run(void)
 			}
 		}
 
+		if(!running)
+			break;
+		now = time(NULL);
 		FD_ZERO(&rd);
 		FD_SET(xfd, &rd);
-		tv.tv_sec = 1;
+		tv.tv_sec = bar_deadline > now ? bar_deadline - now : 0;
 		tv.tv_usec = 0;
 		select(xfd + 1, &rd, NULL, NULL, &tv);
 	}
@@ -2074,10 +1906,8 @@ main(int argc, char *argv[])
 		fprintf(stderr, "usage: 9x [-v]\n");
 		return 1;
 	}
-	if(!(dpy = XOpenDisplay(NULL))){
-		fprintf(stderr, "9x: cannot open display\n");
-		return 1;
-	}
+	if(!(dpy = XOpenDisplay(NULL)))
+		errx(1, "cannot open display");
 	setup();
 	scan();
 	run();
